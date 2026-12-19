@@ -27,6 +27,9 @@ const opdVisit = async (date: any) => {
       let rows = await toLowerColumnName(result);
       // sort rows by time_serv in ascending order
       rows = rows.sort((a: any, b: any) => (a.time_serv > b.time_serv ? 1 : -1));
+      // dedupe vn: query join หลายตารางทำให้ visit เดียวกันออกมาซ้ำหลายแถว
+      // ส่ง visit_id ซ้ำใน request เดียว server ส่วนกลางจะตอบ 500 query is empty
+      rows = rows.filter((r: any, idx: number, arr: any[]) => arr.findIndex((x: any) => x.vn === r.vn) === idx);
 
       // get list of vn from rows
       const vnList = rows.map((item: any) => item.vn);
@@ -144,9 +147,14 @@ const opdVisit = async (date: any) => {
         const chunk = rows.slice(i, i + chunkSize);
 
         const chunkGzip = await gzip({ data: chunk });
-        const response = await axios.post(url, chunkGzip, { headers });
-        sentResult.push(response.data);
-        console.log('sent opdTimeService to moph', i+1, chunk.length, response?.status, response?.data?.result?.rows?.slice(0,2));
+        try {
+          const response = await axios.post(url, chunkGzip, { headers });
+          sentResult.push(response.data);
+          console.log('sent opdTimeService to moph', i+1, chunk.length, response?.status, response?.data?.result?.rows?.slice(0,2));
+        } catch (chunkErr: any) {
+          sentResult.push({ error: chunkErr?.response?.data || chunkErr.message });
+          console.error('==> chunk failed', i, chunk.map((r: any) => r.vn).join(','));
+        }
       }
       console.log('==> opdTimeService sent', rows.length, sentResult)
       return sentResult;

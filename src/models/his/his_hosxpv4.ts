@@ -911,7 +911,7 @@ export class HisHosxpv4Model {
       .leftJoin('patient as pt', 'pt.hn', 'o.hn')
       .leftJoin('person as p', 'p.patient_hn', 'pt.hn')
       .leftJoin('spclty as s', 's.spclty', 'o.spclty')
-      .leftJoin('doctor as d', 'd.CODE', 'o.doctor');
+      .leftJoin('doctor as d', 'd.code', 'o.doctor');
     if (Array.isArray(visitNo)) {
       query.whereIn('o.vn', visitNo);
     } else {
@@ -929,9 +929,11 @@ export class HisHosxpv4Model {
       db.raw(`CASE WHEN odx.diagtype IS NULL THEN '' ELSE odx.diagtype END as DIAGTYPE`),
       db.raw('odx.icd10 as DIAGCODE'),
       db.raw(`CASE WHEN s.provis_code IS NULL THEN '' ELSE s.provis_code END as CLINIC`),
-      db.raw('d.CODE as PROVIDER'),
+      db.raw('d.code as PROVIDER'),
       db.raw('q.update_datetime as D_UPDATE')
-    ).whereRaw(`odx.icd10 REGEXP '[A-Z]'`);
+    ).whereRaw(db.client.driverName === 'pg'
+      ? `odx.icd10 ~ '[A-Z]'`
+      : `odx.icd10 REGEXP '[A-Z]'`);
     return result;
   }
   async getDiagnosisOpdAccident(db: Knex, dateStart: any, dateEnd: any, hospCode = hisHospcode) {
@@ -2749,6 +2751,18 @@ export class HisHosxpv4Model {
       return [];
     }
 
+    const driver = db.client.driverName;
+    const isPg = driver === 'pg' || driver === 'postgres' || driver === 'postgresql';
+    const isMssql = driver === 'mssql';
+    const ts = (dateField: string, timeField: string) =>
+      isPg ? `(${dateField} + ${timeField})` :
+      isMssql ? `CAST(${dateField} AS datetime) + CAST(${timeField} AS datetime)` :
+      `TIMESTAMP(${dateField}, ${timeField})`;
+    const tsDiffSec = (fromField: string, toField: string) =>
+      isPg ? `EXTRACT(EPOCH FROM (${toField} - ${fromField}))` :
+      isMssql ? `DATEDIFF(SECOND, ${fromField}, ${toField})` :
+      `TIMESTAMPDIFF(SECOND, ${fromField}, ${toField})`;
+
     // ข้อมูลการส่งตรวจ -------------------------------------------------------------
     let opdVS = await db('opdscreen_bp')
       .select('vn', 'screen_date', 'screen_time')
@@ -2830,7 +2844,7 @@ export class HisHosxpv4Model {
                  WHEN q.rx_entry_count = 1
                   AND r.dispense_datetime >= q.rx_entry_at
                  THEN ROUND(
-                     TIMESTAMPDIFF(SECOND, q.rx_entry_at, r.dispense_datetime) / 60.0,
+                     ${tsDiffSec('q.rx_entry_at', 'r.dispense_datetime')} / 60.0,
                      2
                  )
                END AS rx_wait_minutes`)
@@ -2851,10 +2865,10 @@ export class HisHosxpv4Model {
         'vn',
         db.raw(`? AS service_type`, ['LAB']),
         'lab_order_number AS source_id',
-        db.raw(`TIMESTAMP(order_date, order_time) AS requested_at`),
-        db.raw(`TIMESTAMP(receive_date, receive_time) AS accepted_at`),
+        db.raw(`${ts('order_date', 'order_time')} AS requested_at`),
+        db.raw(`${ts('receive_date', 'receive_time')} AS accepted_at`),
         db.raw(`NULL AS performed_at`),
-        db.raw(`TIMESTAMP(report_date, report_time) AS reported_at`)
+        db.raw(`${ts('report_date', 'report_time')} AS reported_at`)
       )
       .whereIn('vn', visitNo)
       .unionAll(function () {
@@ -2862,10 +2876,10 @@ export class HisHosxpv4Model {
           'vn',
           db.raw(`? AS service_type`, ['XRAY']),
           'xn AS source_id',
-          db.raw(`TIMESTAMP(request_date, request_time) AS requested_at`),
-          db.raw(`TIMESTAMP(accept_date, accept_time) AS accepted_at`),
-          db.raw(`TIMESTAMP(examined_date, examined_time) AS performed_at`),
-          db.raw(`TIMESTAMP(report_date, report_time) AS reported_at`)
+          db.raw(`${ts('request_date', 'request_time')} AS requested_at`),
+          db.raw(`${ts('accept_date', 'accept_time')} AS accepted_at`),
+          db.raw(`${ts('examined_date', 'examined_time')} AS performed_at`),
+          db.raw(`${ts('report_date', 'report_time')} AS reported_at`)
         )
           .from('xray_report')
           .whereIn('vn', visitNo);
@@ -2875,10 +2889,10 @@ export class HisHosxpv4Model {
           'vn',
           db.raw(`? AS service_type`, ['XRAY']),
           'ekg_request_id AS source_id',
-          db.raw(`TIMESTAMP(ekg_request_date, ekg_request_time) AS requested_at`),
+          db.raw(`${ts('ekg_request_date', 'ekg_request_time')} AS requested_at`),
           db.raw(`NULL AS accepted_at`),
           db.raw(`NULL AS performed_at`),
-          db.raw(`TIMESTAMP(ekg_report_date, ekg_report_time) AS reported_at`)
+          db.raw(`${ts('ekg_report_date', 'ekg_report_time')} AS reported_at`)
         )
           .from('ekg_request')
           .whereIn('vn', visitNo);
@@ -2888,14 +2902,18 @@ export class HisHosxpv4Model {
           'vn',
           db.raw(`? AS service_type`, ['CONS']),
           'consult_id AS source_id',
-          db.raw(`TIMESTAMP(consult_date, consult_time) AS requested_at`),
+          db.raw(`${ts('consult_date', 'consult_time')} AS requested_at`),
           db.raw(`NULL AS accepted_at`),
           db.raw(`NULL AS performed_at`),
-          db.raw(`TIMESTAMP(reply_date, reply_time) AS reported_at`)
+          db.raw(`${ts('reply_date', 'reply_time')} AS reported_at`)
         )
           .from('doctor_consult')
           .whereIn('vn', visitNo);
       })
+      // ปิด union refer_consult ชั่วคราว: readonly user บางฐาน (เช่น HOSxP pg)
+      // ไม่มีสิทธิ์ SELECT ตาราง refer_consult -> ทำ query ทั้ง union พัง
+      // ถ้า grant สิทธิ์แล้ว เปิด block นี้กลับได้
+      /*
       .unionAll(function () {
         this.select(
           'vn',
@@ -2909,7 +2927,10 @@ export class HisHosxpv4Model {
           .from('refer_consult')
           .whereIn('vn', visitNo);
       });
+      */
+      ;
     const investTime = investRsult.map((row) => {
+      row.stage_code = row.service_type; // LAB/XRAY/CONS ฯลฯ
       row.time_start = row.requested_at || row.performed_at || row.reported_at || null;
       row.time_end = row.reported_at || null;
       row.time_check = row.time_end || row.time_start || null;
@@ -2923,7 +2944,7 @@ export class HisHosxpv4Model {
         'r.vn',
         'r.finance_number',
         'r.rcpno',
-        db.raw(`COALESCE(r.bill_date_time, TIMESTAMP(r.bill_date, r.bill_time)) AS receipt_issued_at`),
+        db.raw(`COALESCE(r.bill_date_time, ${ts('r.bill_date', 'r.bill_time')}) AS receipt_issued_at`),
         'r.last_print_datetime',
         'r.print_count',
         'r.finance_pay_type_id',
@@ -2938,6 +2959,7 @@ export class HisHosxpv4Model {
       .orderBy(['receipt_issued_at', 'r.finance_number']);
     let billingData = cashResult.map((row) => {
       row.service_type = 'CASH';
+      row.stage_code = 'CASH';
       row.time_start = row.receipt_issued_at || null;
       row.time_end = row.receipt_issued_at || null;
       return row;
