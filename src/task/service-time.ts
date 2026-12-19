@@ -34,6 +34,21 @@ const opdVisit = async (date: any) => {
       // get list of vn from rows
       const vnList = rows.map((item: any) => item.vn);
 
+      // ดึงใบนัด: oapp.visit_vn ถูก set เมื่อผู้ป่วยมาตามนัด (pt_subtype ไม่น่าเชื่อถือ)
+      const oappRows = await db('oapp')
+        .select('visit_vn', 'nextdate', 'nexttime', 'oapp_telemed')
+        .whereIn('visit_vn', vnList);
+      const apptMap: Record<string, { telemed: boolean, time_appointment: string | null }> = {};
+      for (const a of oappRows) {
+        const telemed = a.oapp_telemed === true || a.oapp_telemed === '1' || a.oapp_telemed === 1;
+        apptMap[a.visit_vn] = {
+          telemed,
+          time_appointment: a.nextdate
+            ? dayjs(a.nextdate).format('YYYY-MM-DD') + ' ' + (a.nexttime || '00:00:00')
+            : null
+        };
+      }
+
       // initialize result arrays for stage and diagnosis
       let resultStage: any[] = [];
       let opdDiagnosis: any[] = [];
@@ -79,7 +94,12 @@ const opdVisit = async (date: any) => {
           visit_date: dayjs(row.date_serv).format('YYYY-MM-DD'),
           time_regis: dayjs(row.date_serv + ' ' + row.time_serv).format('YYYY-MM-DD HH:mm:ss'),
           time_finished: row.time_finished,
-          service_type: row.typein,
+          service_type: apptMap[row.vn] ? (apptMap[row.vn].telemed ? '5' : '2') : '1',
+          register_type: '1',
+          triage_level: row.cause_t || '5',
+          time_arrival: dayjs(row.date_serv + ' ' + row.time_serv).format('YYYY-MM-DD HH:mm:ss'),
+          time_appointment: apptMap[row.vn]?.time_appointment || null,
+          data_source: 'HIS Connect',
           clinic_code: row.clinic_local_code,
           clinic_name: row.clinic_local_name || row.clinic_name || null,
           clinic_code_standard: row.clinic_code || null,
