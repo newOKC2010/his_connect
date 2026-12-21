@@ -99,6 +99,29 @@ const getDatetimeExpr = (db: Knex, dateCol: string, timeCol: string): { sql: str
   return { sql };
 };
 
+// === PostgreSQL helpers (ใช้กับฟังก์ชันที่ยังเป็น MySQL syntax) ===
+const isPgClient = (db: Knex): boolean =>
+  ['pg', 'postgres', 'postgresql'].includes((db.client?.driverName || dbClient).toLowerCase());
+
+// date+time -> 'YYYY-MM-DD HH24:MI:SS' (NULL-safe: date เป็น NULL/'0000-00-00' -> '')
+const pgDT = (dateCol: string, timeCol: string) =>
+  `CASE WHEN ${dateCol} IS NULL OR ${dateCol}::text LIKE '0000-00-00%' THEN '' ELSE TO_CHAR((${dateCol}::text || ' ' || COALESCE(${timeCol}::text, '00:00:00'))::timestamp, 'YYYY-MM-DD HH24:MI:SS') END`;
+
+// timestamp field -> 'YYYY-MM-DD HH24:MI:SS' (NULL/'0000-00-00' -> '')
+const pgTS = (field: string) =>
+  `CASE WHEN ${field} IS NULL OR ${field}::text LIKE '0000-00-00%' THEN '' ELSE TO_CHAR(${field}::timestamp, 'YYYY-MM-DD HH24:MI:SS') END`;
+
+// date field -> 'YYYY-MM-DD' (NULL/'0000-00-00' -> '')
+const pgD = (field: string) =>
+  `CASE WHEN ${field} IS NULL OR ${field}::text LIKE '0000-00-00%' THEN '' ELSE TO_CHAR(${field}::date, 'YYYY-MM-DD') END`;
+
+// number expr -> fixed-decimal text (NULL/'' -> '0.00')
+const pgN = (expr: string, dec = 2) =>
+  `TO_CHAR(COALESCE(NULLIF(${expr}::text, '')::numeric, 0), 'FM999999999990.${'0'.repeat(dec)}')`;
+
+// knex raw() result -> rows array (pg คืน {rows}, mysql คืน [rows, fields])
+const rawRows = (result: any, isPg: boolean) => isPg ? result.rows : result[0];
+
 const getHospcode = async () => {
   try {
     if (typeof global.dbHIS === 'function') {
@@ -169,7 +192,9 @@ export class HisHosxpv4Model {
     return sql
       .select('clinic as department_code', 'name as department_name',
         `'-' as moph_code`)
-      .select(db.raw(`CASE WHEN LOCATE('ฉุกเฉิน', name) > 0 THEN 1 ELSE 0 END as emergency`))
+      .select(db.raw(isPgClient(db)
+        ? `CASE WHEN POSITION('ฉุกเฉิน' IN name) > 0 THEN 1 ELSE 0 END as emergency`
+        : `CASE WHEN LOCATE('ฉุกเฉิน', name) > 0 THEN 1 ELSE 0 END as emergency`))
       .orderBy('name')
       .limit(maxLimit);
   }
@@ -1060,6 +1085,17 @@ export class HisHosxpv4Model {
   }
 
   async getProcedureOpd(db: Knex, visitNo, hospCode = hisHospcode) {
+    const isPg = isPgClient(db);
+    const dateServ = (f: string) => isPg
+      ? pgD(f)
+      : `CASE WHEN ${f} IS NULL OR TRIM(${f}) = '' OR ${f} LIKE '0000-00-00%' THEN '' ELSE DATE_FORMAT(${f}, '%Y-%m-%d') END`;
+    const dUpdate = isPg
+      ? pgDT('o.vstdate', 'o.vsttime')
+      : `CASE WHEN CONCAT(o.vstdate, ' ', o.vsttime) IS NULL OR TRIM(CONCAT(o.vstdate, ' ', o.vsttime)) = '' OR CONCAT(o.vstdate, ' ', o.vsttime) LIKE '0000-00-00%' THEN '' ELSE DATE_FORMAT(CONCAT(o.vstdate, ' ', o.vsttime), '%Y-%m-%d %H:%i:%s') END`;
+    const price = (f: string) => isPg
+      ? pgN(f, 2)
+      : `CASE WHEN ${f} IS NOT NULL AND TRIM(${f}) <> '' THEN REPLACE(FORMAT(${f}, 2), ',', '') ELSE FORMAT(0, 2) END`;
+
     // First query - health_med_service
     const query1 = db('health_med_service as h1')
       .select(
@@ -1068,26 +1104,12 @@ export class HisHosxpv4Model {
         db.raw('os.seq_id'),
         db.raw('os.vn as seq'),
         db.raw('os.vn'),
-        db.raw(`CASE 
-                    WHEN o.vstdate IS NULL OR TRIM(o.vstdate) = '' OR o.vstdate LIKE '0000-00-00%' 
-                    THEN '' 
-                    ELSE DATE_FORMAT(o.vstdate, '%Y-%m-%d') 
-                END as date_serv`),
+        db.raw(`${dateServ('o.vstdate')} as date_serv`),
         db.raw('sp.provis_code as clinic'),
         db.raw('h3.icd10tm as procedcode'),
-        db.raw(`CASE 
-                    WHEN h2.service_price IS NOT NULL AND TRIM(h2.service_price) <> '' 
-                    THEN REPLACE(FORMAT(h2.service_price, 2), ',', '') 
-                    ELSE FORMAT(0, 2) 
-                END as serviceprice`),
+        db.raw(`${price('h2.service_price')} as serviceprice`),
         db.raw('h1.health_med_doctor_id as provider'),
-        db.raw(`CASE 
-                    WHEN CONCAT(o.vstdate, ' ', o.vsttime) IS NULL 
-                        OR TRIM(CONCAT(o.vstdate, ' ', o.vsttime)) = '' 
-                        OR CONCAT(o.vstdate, ' ', o.vsttime) LIKE '0000-00-00%' 
-                    THEN '' 
-                    ELSE DATE_FORMAT(CONCAT(o.vstdate, ' ', o.vsttime), '%Y-%m-%d %H:%i:%s') 
-                END as d_update`)
+        db.raw(`${dUpdate} as d_update`)
       )
       .leftJoin('health_med_service_operation as h2', 'h2.health_med_service_id', 'h1.health_med_service_id')
       .leftJoin('health_med_operation_item as h3', 'h3.health_med_operation_item_id', 'h2.health_med_operation_item_id')
@@ -1119,30 +1141,16 @@ export class HisHosxpv4Model {
         db.raw('os.seq_id'),
         db.raw('os.vn as seq'),
         db.raw('os.vn'),
-        db.raw(`CASE 
-                    WHEN o.vstdate IS NULL OR TRIM(o.vstdate) = '' OR o.vstdate LIKE '0000-00-00%' 
-                    THEN '' 
-                    ELSE DATE_FORMAT(o.vstdate, '%Y-%m-%d') 
-                END as date_serv`),
+        db.raw(`${dateServ('o.vstdate')} as date_serv`),
         db.raw('sp.provis_code as clinic'),
         db.raw(`CASE 
                     WHEN e.icd10tm IS NULL OR e.icd10tm = '' 
                     THEN e.icd9cm 
                     ELSE e.icd10tm 
                 END as procedcode`),
-        db.raw(`CASE 
-                    WHEN e.price IS NOT NULL AND TRIM(e.price) <> '' 
-                    THEN REPLACE(FORMAT(e.price, 2), ',', '') 
-                    ELSE FORMAT(0, 2) 
-                END as serviceprice`),
+        db.raw(`${price('e.price')} as serviceprice`),
         db.raw('r.doctor as provider'),
-        db.raw(`CASE 
-                    WHEN CONCAT(o.vstdate, ' ', o.vsttime) IS NULL 
-                        OR TRIM(CONCAT(o.vstdate, ' ', o.vsttime)) = '' 
-                        OR CONCAT(o.vstdate, ' ', o.vsttime) LIKE '0000-00-00%' 
-                    THEN '' 
-                    ELSE DATE_FORMAT(CONCAT(o.vstdate, ' ', o.vsttime), '%Y-%m-%d %H:%i:%s') 
-                END as d_update`)
+        db.raw(`${dUpdate} as d_update`)
       )
       .leftJoin('er_oper_code as e', 'e.er_oper_code', 'r.er_oper_code')
       .leftJoin('vn_stat as v', 'v.vn', 'r.vn')
@@ -1165,30 +1173,16 @@ export class HisHosxpv4Model {
         db.raw('os.seq_id'),
         db.raw('os.vn as seq'),
         db.raw('os.vn'),
-        db.raw(`CASE 
-                    WHEN r.vstdate IS NULL OR TRIM(r.vstdate) = '' OR r.vstdate LIKE '0000-00-00%' 
-                    THEN '' 
-                    ELSE DATE_FORMAT(r.vstdate, '%Y-%m-%d') 
-                END as date_serv`),
+        db.raw(`${dateServ('r.vstdate')} as date_serv`),
         db.raw('sp.provis_code as clinic'),
         db.raw(`CASE 
                     WHEN e.icd10tm_operation_code IS NULL OR e.icd10tm_operation_code = '' 
                     THEN e.icd9cm 
                     ELSE e.icd10tm_operation_code 
                 END as procedcode`),
-        db.raw(`CASE 
-                    WHEN r.fee IS NOT NULL AND TRIM(r.fee) <> '' 
-                    THEN REPLACE(FORMAT(r.fee, 2), ',', '') 
-                    ELSE FORMAT(0, 2) 
-                END as serviceprice`),
+        db.raw(`${price('r.fee')} as serviceprice`),
         db.raw('r.doctor as provider'),
-        db.raw(`CASE 
-                    WHEN CONCAT(o.vstdate, ' ', o.vsttime) IS NULL 
-                        OR TRIM(CONCAT(o.vstdate, ' ', o.vsttime)) = '' 
-                        OR CONCAT(o.vstdate, ' ', o.vsttime) LIKE '0000-00-00%' 
-                    THEN '' 
-                    ELSE DATE_FORMAT(CONCAT(o.vstdate, ' ', o.vsttime), '%Y-%m-%d %H:%i:%s') 
-                END as d_update`)
+        db.raw(`${dUpdate} as d_update`)
       )
       .leftJoin('person as p', 'p.patient_hn', 'r.hn')
       .leftJoin('dttm as e', 'e.icd9cm', 'r.icd9')
@@ -1217,7 +1211,7 @@ export class HisHosxpv4Model {
             ${query3.toString()}
         `);
 
-    return result[0];
+    return rawRows(result, isPg);
   }
 
   async getChargeOpd(db: Knex, visitNo, hospCode = hisHospcode) {
@@ -1322,7 +1316,9 @@ export class HisHosxpv4Model {
         'lab_items.lab_items_sub_group_code as GROUPCODE',
         'lab_items_sub_group.lab_items_sub_group_name as GROUPNAME')
       // .select(db.raw(`concat(lab_items.lab_items_unit, ' ', lab_order.lab_items_normal_value_ref) as UNIT`))
-      .select(db.raw(`case when lab_order.lab_items_normal_value_ref then concat(lab_items.lab_items_unit,' (', lab_order.lab_items_normal_value_ref,')') else lab_items.lab_items_unit end  as UNIT`))
+      .select(db.raw(isPgClient(db)
+        ? `case when NULLIF(lab_order.lab_items_normal_value_ref::text, '') is not null then concat(lab_items.lab_items_unit,' (', lab_order.lab_items_normal_value_ref,')') else lab_items.lab_items_unit end  as UNIT`
+        : `case when lab_order.lab_items_normal_value_ref then concat(lab_items.lab_items_unit,' (', lab_order.lab_items_normal_value_ref,')') else lab_items.lab_items_unit end  as UNIT`))
       .select(db.raw(`concat(lab_head.order_date, ' ', lab_head.order_time) as DATETIME_INVEST`))
       .select(db.raw(`concat(lab_head.report_date, ' ', lab_head.report_time) as DATETIME_REPORT`))
       .where(columnName, searchNo)
@@ -1333,7 +1329,47 @@ export class HisHosxpv4Model {
   }
 
   async getDrugOpd(db: Knex, visitNo, hospCode = hisHospcode) {
-    const sql = `
+    const isPg = isPgClient(db);
+    const sql = isPg ? `
+            SELECT ? as HOSPCODE,
+                pt.hn as PID, pt.cid as CID,
+                os.seq_id, os.vn as SEQ, os.vn,
+                ${pgD('opi.vstdate')} as date_serv,
+                sp.provis_code as clinic,
+                d.did as DID,d.tmt_tp_code as DID_TMT,
+                d.icode as dcode, d.name as dname,
+                opi.qty as amount,
+                d.packqty as unit,
+                d.units  as unit_packing,
+				concat(d.usage_code, ' ' , d.frequency_code, ' ', d.usage_unit_code, ' ', d.time_code) as usage_code,
+				concat(drugusage.name1, ' ', drugusage.name2 , ' ' , drugusage.name3) as drug_usage,
+				d.therapeutic as caution,
+                ${pgN('opi.unitprice')} as drugprice, 
+                ${pgN('d.unitcost')}  as drugcost, 
+                opi.doctor as provider,
+                CASE WHEN opi.last_modified IS NULL 
+                        OR opi.last_modified::text = '' 
+                        OR opi.last_modified::text LIKE '0000-00-00%'
+                    THEN ${pgDT('opi.rxdate', 'opi.rxtime')}
+                    ELSE TO_CHAR(opi.last_modified::timestamp, 'YYYY-MM-DD HH24:MI:SS')
+                END as d_update
+                
+            FROM
+                opitemrece opi 
+                left join ovst o on o.vn=opi.vn  and o.hn=opi.hn
+                inner join drugitems d on opi.icode=d.icode
+                left join drugusage on d.drugusage=drugusage.drugusage
+                left join spclty sp on o.spclty=sp.spclty
+                left join person p on opi.hn=p.patient_hn 
+                left join patient pt on pt.hn = o.hn
+                left join ovst_seq os on os.vn = o.vn 
+                
+            WHERE 
+                (opi.an is null or opi.an ='') 
+                and opi.vn not in (select i.vn from ipt as i where i.vn=opi.vn) 
+                and opi.icode like '1%'
+                and os.vn=?
+        ` : `
             SELECT ? as HOSPCODE,
                 pt.hn as PID, pt.cid as CID,
                 os.seq_id, os.vn as SEQ, os.vn,
@@ -1426,7 +1462,7 @@ export class HisHosxpv4Model {
     //         and os.vn = '${visitNo}'
     //     `;
     const result = await db.raw(sql, [hisHospcode, visitNo]);
-    return result[0];
+    return rawRows(result, isPg);
   }
 
   async getAdmission(db: Knex, columnName: string, searchValue: any, hospCode = hisHospcode, isRefer = true) {
@@ -1449,7 +1485,6 @@ export class HisHosxpv4Model {
       .leftJoin('provis_instype as ps', 'ps.code', 'p1.nhso_code')
       .leftJoin('dchtype as dt', 'i.dchtype', 'dt.dchtype')
       .leftJoin('dchstts as ds', 'i.dchstts', 'ds.dchstts')
-      .leftJoin('opitemrece as c', 'c.an', 'i.an')
       .leftJoin('doctor', 'a.dx_doctor', 'doctor.code')
       .leftJoin('ward', 'i.ward', 'ward.ward');
     if (Array.isArray(searchValue)) {
@@ -1460,6 +1495,61 @@ export class HisHosxpv4Model {
     if (isRefer) {
       query = query.whereRaw('LENGTH(i.rfrilct) IN (5,9)'); // get only referin
     }
+
+    if (isPgClient(db)) {
+      // pg: ใช้ subquery แทน join+groupBy (pg บังคับ GROUP BY ครบ) และตัดแถวซ้ำจาก iptdiag ด้วย DISTINCT ON
+      return query
+        .select(db.raw(`? as HOSPCODE`, [hisHospcode]),
+          'i.hn as PID', 'q.seq_id', 'o.vn as SEQ',
+          'i.an AS AN', 'pt.cid', 'pt.sex as SEX', 'pt.birthday as dob',
+          db.raw(`${pgDT('i.regdate', 'i.regtime')} as datetime_admit`),
+          'i.ward as WARD_LOCAL',
+          db.raw(`COALESCE(s.provis_code, '') AS wardadmit`),
+          `ward.name as WARDADMITNAME`, 'i.pttype as insuregrp', 'p1.pcode as inscl',
+          'p1.hipdata_code as insclass', 'p1.pttype_std_code as insure',
+          db.raw(`CASE WHEN COALESCE(ps.pttype_std_code, '') <> '' THEN p1.pttype_std_code ELSE ps.pttype_std_code END AS instype`),
+          db.raw(`RIGHT(COALESCE((SELECT export_code FROM ovstist WHERE ovstist = i.ivstist)::text, ''), 1) AS typein`),
+          'i.rfrilct as referinhosp', 'i.rfrics as causein',
+          'i.rfrolct as referouthosp', 'i.rfrocs as causeout',
+          db.raw(`CASE
+                    WHEN i.bw::text ~ '^0+([.]0+)?$' THEN ''
+                    WHEN i.bw IS NOT NULL THEN CAST(i.bw / 1000.0 AS NUMERIC(5,1))::text
+                    WHEN os.bw IS NULL OR os.bw::text ~ '^0+([.]0+)?$' THEN ''
+                    ELSE CAST(os.bw AS NUMERIC(5,1))::text
+                  END AS admitweight,
+                  CASE WHEN os.height::text ~ '^0+([.]0+)?$' THEN '' ELSE os.height::text END AS admitheight,
+                  CASE WHEN i.dchdate IS NULL THEN '' ELSE ${pgDT('i.dchdate', 'i.dchtime')} END AS datetime_disch,
+                  COALESCE(s.provis_code, '') AS warddisch,
+                  ward.name as WARDDISCHNAME,
+                  COALESCE(ds.nhso_dchstts, '') AS dischstatus,
+                  COALESCE(dt.nhso_dchtype, '') AS dischtype,
+                  CASE WHEN i.dchtype = '04' THEN i.rfrolct ELSE '' END AS referouthosp,
+                  CASE WHEN i.dchtype = '04'
+                       THEN CASE WHEN NULLIF(BTRIM(i.rfrocs), '')::int = 7 THEN '5'
+                                 WHEN i.rfrocs IS NOT NULL AND BTRIM(i.rfrocs) <> '' THEN '1'
+                                 ELSE '' END
+                       ELSE '' END AS causeout,
+                  (SELECT COALESCE(ROUND(SUM(c2.qty * c2.cost), 0), 0)
+                     FROM opitemrece c2 WHERE c2.an = i.an) AS cost,
+                  COALESCE(ROUND(a.uc_money, 2), 0.00) AS price,
+                  (SELECT ROUND(COALESCE(SUM(CASE WHEN c2.paidst IN ('01','03')
+                                                THEN c2.sum_price ELSE 0 END), 0), 2)
+                     FROM opitemrece c2 WHERE c2.an = i.an) AS payprice`),
+          db.raw(`COALESCE(ROUND(a.paid_money, 2), 0.00) AS actualpay`),
+          'a.dx_doctor as dr', 'doctor.licenseno as provider',
+          db.raw(`${pgTS('idx.modify_datetime')} AS d_update`),
+          'i.drg', 'a.rw', 'i.adjrw', 'i.wtlos',
+          db.raw(`COALESCE(NULLIF(i.grouper_err::text, '')::int, 1) AS error,
+                  COALESCE(NULLIF(i.grouper_warn::text, '')::int, 64) AS warning,
+                  COALESCE(NULLIF(i.grouper_actlos::text, '')::int, 0) AS actlos,
+                  COALESCE(NULLIF(i.grouper_version::text, ''), '5.1.3') AS grouper_version,
+                  COALESCE(NULLIF(i.grouper_version::text, ''), '5.1.3') AS grouper_version`),
+          'i.prediag as admit_diag')
+        .distinctOn('i.an')
+        .orderBy('i.an');
+    }
+
+    query = query.leftJoin('opitemrece as c', 'c.an', 'i.an');
     return query
       .select(db.raw(`? as HOSPCODE`, [hisHospcode]),
         'i.hn as PID', 'q.seq_id', 'o.vn as SEQ',
@@ -1938,30 +2028,43 @@ export class HisHosxpv4Model {
       query.where('q.vn', visitNo);
     }
 
+    const isPg = isPgClient(db);
+    const dtServ = isPg ? pgDT('o.vstdate', 'o.vsttime')
+      : `date_format(concat(o.vstdate, ' ', o.vsttime),'%Y-%m-%d %H:%i:%s')`;
+    const nn = (expr: string, def: string) => isPg
+      ? `COALESCE(${expr}::text, '${def}')`
+      : `ifnull(${expr},'${def}')`;
+    const pad2 = (expr: string, def: string) => isPg
+      ? `COALESCE(LPAD(${expr}::text,2,'0'),'${def}')`
+      : `ifnull(lpad(${expr},2,'0'),'${def}')`;
+    const gcs = (f: string, max: number, def: string) => isPg
+      ? `CASE WHEN ${f}::text IN (${Array.from({ length: max }, (_, i) => `'${i + 1}'`).join(',')}) THEN ${f}::text ELSE '${def}' END`
+      : `IF (${f} IN (${Array.from({ length: max }, (_, i) => i + 1).join(',')}),${f},'${def}')`;
+
     return await query
       .select(db.raw('? as HOSPCODE', [hisHospcode]), 'o.hn',
         'o.hn as pid', 'p.cid as cid',
         'q.seq_id', 'q.vn as seq', 'd.*',
-        db.raw("date_format(concat(o.vstdate, ' ', o.vsttime),'%Y-%m-%d %H:%i:%s') datetime_serv"),
-        db.raw("date_format(concat(o.vstdate, ' ', o.vsttime),'%Y-%m-%d %H:%i:%s') datetime_ae"),
-        db.raw("ifnull(lpad(d.er_accident_type_id,2,'0'),'') aetype"),
-        db.raw("ifnull(lpad(d.accident_place_type_id,2,'0'),'99') aeplace"),
-        db.raw("ifnull(vt.export_code, '1') typein_ae"),
-        db.raw("ifnull(d.accident_person_type_id,'9') traffic"),
-        db.raw("ifnull(tt.export_code, '99') vehicle"),
-        db.raw("ifnull(d.accident_alcohol_type_id,'9') alcohol"),
-        db.raw("ifnull(d.accident_drug_type_id,'9') nacrotic_drug"),
-        db.raw("ifnull(d.accident_belt_type_id,'9') belt"),
-        db.raw("ifnull(d.accident_helmet_type_id,'9') helmet"),
-        db.raw("ifnull(d.accident_airway_type_id,'3') airway"),
-        db.raw("ifnull(d.accident_bleed_type_id,'3') stopbleed"),
-        db.raw("ifnull(d.accident_splint_type_id,'3') splint"),
-        db.raw("ifnull(d.accident_fluid_type_id,'3') fluid"),
-        db.raw("ifnull(d.er_emergency_type, '6') urgency"),
-        db.raw("IF (d.gcs_e IN (1, 2, 3, 4),d.gcs_e,'4') coma_eye"),
-        db.raw("IF (d.gcs_v IN (1, 2, 3, 4, 5),d.gcs_v,'5') coma_verbal"),
-        db.raw("IF (d.gcs_m IN (1, 2, 3, 4, 5, 6),d.gcs_m,'6') coma_motor"),
-        db.raw("date_format(now(), '%Y-%m-%d %H:%i:%s') d_update"),
+        db.raw(`${dtServ} datetime_serv`),
+        db.raw(`${dtServ} datetime_ae`),
+        db.raw(`${pad2('d.er_accident_type_id', '')} aetype`),
+        db.raw(`${pad2('d.accident_place_type_id', '99')} aeplace`),
+        db.raw(`${nn('vt.export_code', '1')} typein_ae`),
+        db.raw(`${nn('d.accident_person_type_id', '9')} traffic`),
+        db.raw(`${nn('tt.export_code', '99')} vehicle`),
+        db.raw(`${nn('d.accident_alcohol_type_id', '9')} alcohol`),
+        db.raw(`${nn('d.accident_drug_type_id', '9')} nacrotic_drug`),
+        db.raw(`${nn('d.accident_belt_type_id', '9')} belt`),
+        db.raw(`${nn('d.accident_helmet_type_id', '9')} helmet`),
+        db.raw(`${nn('d.accident_airway_type_id', '3')} airway`),
+        db.raw(`${nn('d.accident_bleed_type_id', '3')} stopbleed`),
+        db.raw(`${nn('d.accident_splint_type_id', '3')} splint`),
+        db.raw(`${nn('d.accident_fluid_type_id', '3')} fluid`),
+        db.raw(`${nn('d.er_emergency_type', '6')} urgency`),
+        db.raw(`${gcs('d.gcs_e', 4, '4')} coma_eye`),
+        db.raw(`${gcs('d.gcs_v', 5, '5')} coma_verbal`),
+        db.raw(`${gcs('d.gcs_m', 6, '6')} coma_motor`),
+        db.raw(isPg ? `TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS') d_update` : `date_format(now(), '%Y-%m-%d %H:%i:%s') d_update`),
         'd.dba');
   }
 
@@ -1971,21 +2074,29 @@ export class HisHosxpv4Model {
       .leftJoin('patient', 'oe.hn', 'patient.hn')
       .leftJoin('person', 'oe.hn', 'person.patient_hn')
       .select(db.raw('? as HOSPCODE', [hisHospcode]))
-      .select('patient.hn as PID', 'patient.cid as CID', 'di.std_code as DRUGALLERGY',
-        'oe.agent as DNAME', 'oe.seriousness_id as ALEVE',
-        'oe.symptom as DETAIL', 'oe.opd_allergy_source_id as INFORMANT')
-      .select(db.raw(`if(oe.report_date is null 
-                    or trim(oe.report_date)=' ' 
+      .select(db.raw(`patient.hn as ${isPgClient(db) ? '"PID"' : 'PID'}`),
+        db.raw(`patient.cid as ${isPgClient(db) ? '"CID"' : 'CID'}`),
+        db.raw(`di.std_code as ${isPgClient(db) ? '"DRUGALLERGY"' : 'DRUGALLERGY'}`),
+        db.raw(`oe.agent as ${isPgClient(db) ? '"DNAME"' : 'DNAME'}`),
+        db.raw(`oe.seriousness_id as ${isPgClient(db) ? '"ALEVE"' : 'ALEVE'}`),
+        db.raw(`oe.symptom as ${isPgClient(db) ? '"DETAIL"' : 'DETAIL'}`),
+        db.raw(`oe.opd_allergy_source_id as ${isPgClient(db) ? '"INFORMANT"' : 'INFORMANT'}`))
+      .select(db.raw(isPgClient(db)
+        ? `${pgD('oe.report_date')} as "DATERECORD"`
+        : `if(oe.report_date is null
+                    or trim(oe.report_date)=' '
                     or oe.report_date like '0000-00-00%',
                     '', date_format(oe.report_date,'%Y-%m-%d')) as DATERECORD`))
       .select(db.raw('? as INFORMHOSP', [hisHospcode]))
-      .select(db.raw(`(select case when 
-                    oe.allergy_relation_id in ('1','2','3','4','5') 
+      .select(db.raw(`(select case when
+                    oe.allergy_relation_id in ('1','2','3','4','5')
                 then  oe.allergy_relation_id
-                else  '1'  end) as TYPEDX`))
-      .select(db.raw(`'' as SYMPTOM`))
-      .select(db.raw(`if(oe.update_datetime is null or trim(oe.update_datetime) = '' 
-                or oe.update_datetime like '0000-00-00%', '', 
+                else  '1'  end) as ${isPgClient(db) ? '"TYPEDX"' : 'TYPEDX'}`))
+      .select(db.raw(`'' as ${isPgClient(db) ? '"SYMPTOM"' : 'SYMPTOM'}`))
+      .select(db.raw(isPgClient(db)
+        ? `${pgTS('oe.update_datetime')} as "D_UPDATE"`
+        : `if(oe.update_datetime is null or trim(oe.update_datetime) = ''
+                or oe.update_datetime like '0000-00-00%', '',
                 date_format(oe.update_datetime,'%Y-%m-%d %H:%i:%s')) as D_UPDATE`))
       .where('oe.hn', hn)
   }
@@ -2086,27 +2197,56 @@ export class HisHosxpv4Model {
 
       .select(db.raw('? as HOSPCODE', [hisHospcode]))
       .select('ro.refer_number as REFERID'
-        , db.raw('concat(?,ro.refer_number) as REFERID_PROVINCE', [hisHospcode]),
+        , db.raw(isPgClient(db)
+            ? '(? || ro.refer_number) as REFERID_PROVINCE'
+            : 'concat(?,ro.refer_number) as REFERID_PROVINCE', [hisHospcode]),
         'pt.hn as PID', 'pt.cid', 'os.seq_id', 'os.vn as SEQ', 'o.an as AN')
       .select('o.i_refer_number as REFERID_ORIGIN', 'o.rfrilct as HOSPCODE_ORIGIN',
-        db.raw(`if(concat(o.vstdate,' ', o.vsttime) is null 
-                or trim(concat(o.vstdate,' ', o.vsttime)) = '' 
+        ...(isPgClient(db)
+          ? [db.raw(`${pgDT('o.vstdate', 'o.vsttime')} as DATETIME_SERV,
+                ${pgDT('i.regdate', 'i.regtime')} as DATETIME_ADMIT,
+                ${pgDT('ro.refer_date', 'ro.refer_time')} as DATETIME_REFER,
+                CASE WHEN sp.provis_code IS NULL OR sp.provis_code = ''
+                    THEN '00100' ELSE sp.provis_code END as CLINIC_REFER,
+                ro.refer_hospcode as HOSP_DESTINATION,
+                concat('CC:',s.cc,' HPI:',s.hpi,' PMH:',s.pmh) as CHIEFCOMP,
+                '' as PHYSICALEXAM,
+                COALESCE(ro.pre_diagnosis,'ไม่ระบุ') as DIAGFIRST,
+                COALESCE(ro.pre_diagnosis,'ไม่ระบุ') as DIAGLAST,
+                COALESCE(ro.ptstatus_text,'ไม่ระบุ') as PSTATUS,
+                o.doctor as dr, doctor.licenseno as provider,
+                (select case e.er_pt_type
+                    when '2' then '2'
+                    when '1' then '3'
+                else
+                    '1'
+                end
+                ) as PTYPE,
+                COALESCE(e.er_emergency_level_id,'5') as EMERGENCY,
+                '99' as PTYPEDIS,
+                CASE WHEN ro.refer_cause IN ('1','2') THEN ro.refer_cause ELSE '1' END as CAUSEOUT,
+                ro.request_text as REQUEST,
+                ro.doctor as PROVIDER,
+                ${pgDT('o.vstdate', 'o.vsttime')} as D_UPDATE`)]
+          : [
+            db.raw(`if(concat(o.vstdate,' ', o.vsttime) is null
+                or trim(concat(o.vstdate,' ', o.vsttime)) = ''
                 or concat(o.vstdate,' ', o.vsttime) like '0000-00-00%',
                 '', date_format(concat(o.vstdate,' ', o.vsttime),'%Y-%m-%d %H:%i:%s')) as DATETIME_SERV`),
-        db.raw(`if(concat(i.regdate,' ', i.regtime) is null 
-                        or trim(concat(i.regdate,' ', i.regtime)) = '' 
+            db.raw(`if(concat(i.regdate,' ', i.regtime) is null
+                        or trim(concat(i.regdate,' ', i.regtime)) = ''
                         or concat(i.regdate,' ', i.regtime) like '0000-00-00%','',
                     date_format(concat(i.regdate,' ', i.regtime),'%Y-%m-%d %H:%i:%s')
                 ) as DATETIME_ADMIT`),
-        db.raw(`if(
-                    concat(ro.refer_date, ' ', ro.refer_time) is null 
-                        or trim(concat(ro.refer_date, ' ', ro.refer_time)) = '' 
+            db.raw(`if(
+                    concat(ro.refer_date, ' ', ro.refer_time) is null
+                        or trim(concat(ro.refer_date, ' ', ro.refer_time)) = ''
                         or concat(ro.refer_date, ' ', ro.refer_time) like '0000-00-00%',
                     '',
                     date_format(concat(ro.refer_date, ' ', ro.refer_time),'%Y-%m-%d %H:%i:%s')
                 ) as DATETIME_REFER,
                 if (
-                    sp.provis_code is null 
+                    sp.provis_code is null
                         or sp.provis_code = '',
                     '00100',
                     sp.provis_code
@@ -2118,17 +2258,17 @@ export class HisHosxpv4Model {
                 ifnull(ro.pre_diagnosis,'ไม่ระบุ') as DIAGLAST,
                 ifnull(ro.ptstatus_text,'ไม่ระบุ') as PSTATUS,
                 ovst.doctor as dr, doctor.licenseno as provider,
-                (select case e.er_pt_type 
-                    when '2' then '2' 
-                    when '1' then '3' 
-                else 
-                    '1' 
+                (select case e.er_pt_type
+                    when '2' then '2'
+                    when '1' then '3'
+                else
+                    '1'
                 end
                 ) as PTYPE,
                 ifnull(e.er_emergency_level_id,'5') as EMERGENCY,
                 '99' as PTYPEDIS,
                 if(
-                    ro.refer_cause = '1' 
+                    ro.refer_cause = '1'
                         or ro.refer_cause = '2' ,
                     ro.refer_cause,
                     '1'
@@ -2136,12 +2276,13 @@ export class HisHosxpv4Model {
                 ro.request_text as REQUEST,
                 ro.doctor as PROVIDER,
                 if(
-                    concat(o.vstdate, ' ', o.vsttime) is null 
-                        or trim(concat(o.vstdate, ' ', o.vsttime)) = '' 
+                    concat(o.vstdate, ' ', o.vsttime) is null
+                        or trim(concat(o.vstdate, ' ', o.vsttime)) = ''
                         or concat(o.vstdate, ' ', o.vsttime) like '0000-00-00%',
                     '',
                     date_format(concat(o.vstdate, ' ', o.vsttime),'%Y-%m-%d %H:%i:%s')
                 ) as D_UPDATE `)
+          ])
       )
       .where(columnName, searchNo)
       .whereNotNull('ro.refer_hospcode')
@@ -2246,27 +2387,30 @@ export class HisHosxpv4Model {
   }
 
   async getCareRefer(db: Knex, referNo, hospCode = hisHospcode) {
+    const isPg = isPgClient(db);
     const sql = `
-            select 
+            select
                 '${hisHospcode}' as hospcode,
                 ro.refer_number as referid,
                 concat('${hisHospcode}',ro.refer_number ) as referid_province,
                 '' as caretype,
-                if(
-                    concat(ro.refer_date, ' ', ro.refer_time) is null 
-                        or trim(concat(ro.refer_date, ' ', ro.refer_time)) = '' 
+                ${isPg
+                  ? `${pgDT('ro.refer_date', 'ro.refer_time')} as d_update`
+                  : `if(
+                    concat(ro.refer_date, ' ', ro.refer_time) is null
+                        or trim(concat(ro.refer_date, ' ', ro.refer_time)) = ''
                         or concat(ro.refer_date, ' ', ro.refer_time) like '0000-00-00%',
                     '',
                     date_format(concat(ro.refer_date, ' ', ro.refer_time),'%Y-%m-%d %H:%i:%s')
-                ) as d_update 
-                
+                ) as d_update`}
+
             from
-                referout ro 
-            where 
+                referout ro
+            where
                 ro.refer_number = ?
             `;
     const result = await db.raw(sql, [referNo]);
-    return result[0];
+    return rawRows(result, isPg);
   }
 
   // verified for mysql, pg, mssql
@@ -2277,6 +2421,11 @@ export class HisHosxpv4Model {
 
       // ตรวจสอบชนิด database เพื่อเลือกฟังก์ชันนับตัวอักษร (MSSQL ใช้ LEN, อื่นๆ ใช้ LENGTH)
       const lenFunc = db.client.driverName === 'mssql' ? 'LEN' : 'LENGTH';
+      const isPg = isPgClient(db);
+      // pg ไม่รู้ type ของ bind param ใน CONCAT -> บังคับ ::text
+      const hospParam = isPg ? '?::text' : '?';
+      // pg lowercase alias ที่ไม่ได้ quote -> caller อ่าน UPPERCASE ไม่ได้
+      const qa = (a: string) => isPg ? `"${a}"` : a;
 
       const result = await db('referin')
         .leftJoin('patient', 'referin.hn', 'patient.hn')
@@ -2284,12 +2433,12 @@ export class HisHosxpv4Model {
         .leftJoin('refer_reply', 'referin.vn', 'refer_reply.vn')
         .select([
           db.raw('? as "HOSPCODE"', [hospCode]),
-          'referin.refer_hospcode as HOSP_SOURCE',
-          'patient.cid as CID_IN',
-          'referin.hn as PID_IN',
-          'referin.vn as SEQ_IN',
-          'referin.docno as REFERID',
-          'referin.refer_date as DATETIME_REFER',
+          db.raw(`referin.refer_hospcode as ${qa('HOSP_SOURCE')}`),
+          db.raw(`patient.cid as ${qa('CID_IN')}`),
+          db.raw(`referin.hn as ${qa('PID_IN')}`),
+          db.raw(`referin.vn as ${qa('SEQ_IN')}`),
+          db.raw(`referin.docno as ${qa('REFERID')}`),
+          db.raw(`referin.refer_date as ${qa('DATETIME_REFER')}`),
           'referin.icd10 as detail',
           'refer_reply.diagnosis_text as reply_diagnostic',
           'refer_reply.advice_text as reply_recommend',
@@ -2297,7 +2446,7 @@ export class HisHosxpv4Model {
               AND referin.referin_number <> '' 
               AND referin.referin_number <> '-' 
             THEN referin.referin_number 
-            ELSE CONCAT(?, '-', referin.docno) 
+            ELSE CONCAT(${hospParam}, '-', referin.docno) 
             END as "REFERID_SOURCE"`, [hospCode]),
           db.raw(`CONCAT(refer_reply.reply_date, ' ', refer_reply.reply_time) as reply_date`),
           db.raw(`'' as "AN_IN"`),
