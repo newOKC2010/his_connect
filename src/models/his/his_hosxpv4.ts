@@ -1512,12 +1512,12 @@ export class HisHosxpv4Model {
           'i.rfrilct as referinhosp', 'i.rfrics as causein',
           'i.rfrolct as referouthosp', 'i.rfrocs as causeout',
           db.raw(`CASE
-                    WHEN i.bw::text ~ '^0+([.]0+)?$' THEN ''
+                    WHEN i.bw::text ~ '^0+([.]0+){0,1}$' THEN ''
                     WHEN i.bw IS NOT NULL THEN CAST(i.bw / 1000.0 AS NUMERIC(5,1))::text
-                    WHEN os.bw IS NULL OR os.bw::text ~ '^0+([.]0+)?$' THEN ''
+                    WHEN os.bw IS NULL OR os.bw::text ~ '^0+([.]0+){0,1}$' THEN ''
                     ELSE CAST(os.bw AS NUMERIC(5,1))::text
                   END AS admitweight,
-                  CASE WHEN os.height::text ~ '^0+([.]0+)?$' THEN '' ELSE os.height::text END AS admitheight,
+                  CASE WHEN os.height::text ~ '^0+([.]0+){0,1}$' THEN '' ELSE os.height::text END AS admitheight,
                   CASE WHEN i.dchdate IS NULL THEN '' ELSE ${pgDT('i.dchdate', 'i.dchtime')} END AS datetime_disch,
                   COALESCE(s.provis_code, '') AS warddisch,
                   ward.name as WARDDISCHNAME,
