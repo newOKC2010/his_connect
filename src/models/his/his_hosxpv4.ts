@@ -2824,11 +2824,11 @@ export class HisHosxpv4Model {
       .leftJoin('rx_stat as r', 'r.vn', 'v.vn')
       .leftJoin(
         db('ovst_service_time')
-          .select('vn')
-          .count('* as rx_entry_count')
-          .min('service_begin_datetime as rx_entry_at')
+          .select('vn',
+            db.raw(`MIN(CASE WHEN ovst_service_time_type_code = 'OPD-RX-ENTRY' THEN service_begin_datetime END) AS rx_entry_at`),
+            db.raw(`MAX(CASE WHEN ovst_service_time_type_code = 'OPD-RX-CHECK' THEN service_end_datetime END) AS rx_check_end`))
           .whereIn('vn', visitNo)
-          .andWhere('ovst_service_time_type_code', 'OPD-RX-ENTRY')
+          .whereIn('ovst_service_time_type_code', ['OPD-RX-ENTRY', 'OPD-RX-CHECK'])
           .groupBy('vn')
           .as('q'),
         'q.vn',
@@ -2836,15 +2836,15 @@ export class HisHosxpv4Model {
       )
       .select(
         'v.vn',
-        'q.rx_entry_count',
-        db.raw('CASE WHEN q.rx_entry_count = 1 THEN q.rx_entry_at END AS rx_entry_at'),
+        'q.rx_entry_at',
+        'q.rx_check_end',
         'r.review_start_datetime as review_start_at',
         'r.dispense_datetime as dispense_at',
         db.raw(`CASE
-                 WHEN q.rx_entry_count = 1
-                  AND r.dispense_datetime >= q.rx_entry_at
+                 WHEN q.rx_entry_at IS NOT NULL
+                  AND COALESCE(r.dispense_datetime, q.rx_check_end) >= q.rx_entry_at
                  THEN ROUND(
-                     ${tsDiffSec('q.rx_entry_at', 'r.dispense_datetime')} / 60.0,
+                     ${tsDiffSec('q.rx_entry_at', 'COALESCE(r.dispense_datetime, q.rx_check_end)')} / 60.0,
                      2
                  )
                END AS rx_wait_minutes`)
@@ -2855,7 +2855,7 @@ export class HisHosxpv4Model {
       stage_code: 'DRUG',
       order_time: row?.rx_entry_at || null,
       time_start: row?.review_start_at || row?.rx_entry_at,
-      time_end: row.dispense_at,
+      time_end: row.dispense_at || row.rx_check_end || null,
       rx_wait_minutes: row.rx_wait_minutes
     }));
 
@@ -2957,13 +2957,28 @@ export class HisHosxpv4Model {
       )
       .whereIn('r.vn', visitNo)
       .orderBy(['receipt_issued_at', 'r.finance_number']);
+    const rcptVns = new Set(cashResult.map((row: any) => row.vn));
+    // fallback: vn ที่ไม่มีใบเสร็จ ใช้เวลาบันทึกที่ห้องการเงิน (OPD-FINANCE) แทน
+    const finRows = await db('ovst_service_time')
+      .select('vn')
+      .min('service_begin_datetime as fin_begin')
+      .max('service_end_datetime as fin_end')
+      .whereIn('vn', visitNo)
+      .andWhere('ovst_service_time_type_code', 'OPD-FINANCE')
+      .groupBy('vn');
+    const finData = finRows
+      .filter((row: any) => !rcptVns.has(row.vn))
+      .map((row: any) => ({
+        vn: row.vn, stage_code: 'CASH',
+        time_start: row.fin_begin, time_end: row.fin_end
+      }));
     let billingData = cashResult.map((row) => {
       row.service_type = 'CASH';
       row.stage_code = 'CASH';
       row.time_start = row.receipt_issued_at || null;
       row.time_end = row.receipt_issued_at || null;
       return row;
-    });
+    }).concat(finData);
 
 
     // รวมข้อมูลทั้งหมด -------------------------------------------------------------
