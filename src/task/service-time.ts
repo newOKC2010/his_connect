@@ -11,9 +11,14 @@ let db: Knex = dbConnection('HIS');
 
 let token: string;
 const sendUrl = process.env.NREFER_API_URL || 'https://nrefer.moph.go.th/api/his';
+const isSendTimeService: boolean = process.env.SEND_SERVICE_TIME?.trim().toLowerCase() !== 'false';
 
 export const opdTimeService = async (date: any = null) => {
-  date = date || dayjs().subtract(1, 'days').format('YYYY-MM-DD');
+  if (!isSendTimeService) {
+    console.log(dayjs().format('HH:mm:ss'), 'opdTimeService is disabled by SEND_SERVICE_TIME=false');
+    return false;
+  }
+  date = date || dayjs().subtract(25, 'hours').format('YYYY-MM-DD');
   return opdVisit(date);
 }
 
@@ -90,16 +95,17 @@ const opdVisit = async (date: any) => {
         let visit = {
           visit_id: row.hospcode + '-' + (row.vn || row.seq),
           hospcode: row.hospcode || process.env.HOSPCODE,
-          vn: row.vn,
+          vn: row.vn || row.seq,
           visit_date: dayjs(row.date_serv).format('YYYY-MM-DD'),
           time_regis: dayjs(row.date_serv + ' ' + row.time_serv).format('YYYY-MM-DD HH:mm:ss'),
           time_finished: row.time_finished,
           service_type: apptMap[row.vn] ? (apptMap[row.vn].telemed ? '5' : '2') : '1',
           register_type: '1',
-          triage_level: row.cause_t || '5',
+          triage_level: row.triage_level || row.emergency || row.triage || row.cause_t || '5',
           time_arrival: dayjs(row.date_serv + ' ' + row.time_serv).format('YYYY-MM-DD HH:mm:ss'),
           time_appointment: apptMap[row.vn]?.time_appointment || null,
           data_source: 'HIS Connect',
+          clinic: row?.clinic_code || row?.clinic || null,
           clinic_code: row.clinic_local_code,
           clinic_name: row.clinic_local_name || row.clinic_name || null,
           clinic_code_standard: row.clinic_code || null,

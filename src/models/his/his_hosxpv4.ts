@@ -885,6 +885,7 @@ export class HisHosxpv4Model {
       'er.gcs_e', 'er.gcs_v', 'er.gcs_m',
       'er.pupil_l as pupil_left',
       'er.pupil_r as pupil_right',
+      'er_regist.er_emergency_level_id as triage_level',
       db.raw(`CASE 
                   WHEN (o.ovstost >= '01' AND o.ovstost <= '14') THEN '2' 
                   WHEN o.ovstost IN ('98', '99', '61', '62', '63', '00') THEN '1' 
@@ -942,23 +943,29 @@ export class HisHosxpv4Model {
     } else {
       query.where('o.vn', visitNo);
     }
+    const clientName = String(db.client.config.client || '').toLowerCase();
+    const isPg = ['pg', 'postgresql', 'pgnative'].includes(clientName);
+    if (isPg) {
+      query.whereRaw(`odx.icd10 ~ ?`, ['[A-Z]']);
+    } else {
+      query.whereRaw(`odx.icd10 REGEXP ?`, ['[A-Z]']);
+    }
+
     const result = await query.select(
-      db.raw('? as HOSPCODE', [hisHospcode]),
-      db.raw('pt.cid as CID'),
-      db.raw('o.hn as PID'),
-      db.raw('o.hn'),
-      db.raw('q.seq_id'),
-      db.raw('q.vn as SEQ'),
-      db.raw('q.vn as VN'),
-      db.raw('o.vstdate as DATE_SERV'),
-      db.raw(`CASE WHEN odx.diagtype IS NULL THEN '' ELSE odx.diagtype END as DIAGTYPE`),
-      db.raw('odx.icd10 as DIAGCODE'),
-      db.raw(`CASE WHEN s.provis_code IS NULL THEN '' ELSE s.provis_code END as CLINIC`),
-      db.raw('d.code as PROVIDER'),
-      db.raw('q.update_datetime as D_UPDATE')
-    ).whereRaw(db.client.driverName === 'pg'
-      ? `odx.icd10 ~ '[A-Z]'`
-      : `odx.icd10 REGEXP '[A-Z]'`);
+      db.raw(`? as "HOSPCODE"`, [hospCode]),
+      db.raw(`pt.cid as "CID"`),
+      db.raw(`o.hn as "PID"`),
+      'o.hn',
+      'q.seq_id',
+      db.raw(`q.vn as "SEQ"`),
+      db.raw(`q.vn as "VN"`),
+      db.raw(`o.vstdate as "DATE_SERV"`),
+      db.raw(`CASE WHEN odx.diagtype IS NULL THEN '' ELSE odx.diagtype END as "DIAGTYPE"`),
+      db.raw(`odx.icd10 as "DIAGCODE"`),
+      db.raw(`CASE WHEN s.provis_code IS NULL THEN '' ELSE s.provis_code END as "CLINIC"`),
+      db.raw(`d.code as "PROVIDER"`),
+      db.raw(`q.update_datetime as "D_UPDATE"`)
+    );
     return result;
   }
   async getDiagnosisOpdAccident(db: Knex, dateStart: any, dateEnd: any, hospCode = hisHospcode) {

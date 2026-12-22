@@ -46,8 +46,25 @@ function getPM2Processes(): PM2Process[] | null {
   }
 
   try {
-    const output = execSync('pm2 jlist', { encoding: 'utf8' });
-    pm2Cache.processes = JSON.parse(output);
+    const output = execSync('pm2 jlist', {
+      encoding: 'utf8',
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+
+    // ข้ามข้อความขึ้นต้นอย่าง [PM2] ไปหาจุดเริ่มของ JSON Array จริงๆ
+    const trimmed = output.trim();
+    if (trimmed.endsWith('[]')) {
+      pm2Cache.processes = [];
+    } else {
+      const start = trimmed.indexOf('[{');
+      const end = trimmed.lastIndexOf(']');
+      if (start === -1 || end === -1 || end < start) {
+        throw new Error(`Invalid JSON output: ${trimmed.slice(0, 120)}`);
+      }
+      pm2Cache.processes = JSON.parse(trimmed.slice(start, end + 1));
+    }
+
     pm2Cache.lastUpdate = now;
     return pm2Cache.processes;
   } catch (error) {
