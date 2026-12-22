@@ -2932,6 +2932,19 @@ export class HisHosxpv4Model {
       row.time_end = null;
       return row;
     });
+    // fallback SCR: vn ที่ไม่มี opdscreen_bp ใช้เวลา OPD-SCREEN แทน
+    const scrVns = new Set(opdVS.map((row: any) => row.vn));
+    const scrSvc = await db('ovst_service_time')
+      .select('vn')
+      .min('service_begin_datetime as time_start')
+      .max('service_end_datetime as time_end')
+      .whereIn('vn', visitNo)
+      .andWhere('ovst_service_time_type_code', 'OPD-SCREEN')
+      .groupBy('vn');
+    opdVS = opdVS.concat(
+      scrSvc.filter((row: any) => !scrVns.has(row.vn))
+        .map((row: any) => ({ ...row, stage_code: 'SCR' }))
+    );
 
     // ข้อมูลการรักษาของแพทย์
     let drTime = await db('ovst_service_time as s')
@@ -2956,6 +2969,22 @@ export class HisHosxpv4Model {
       row.time_end = row.doctor_finished_at ? dayjs(row.doctor_finished_at).format('YYYY-MM-DD HH:mm:ss') : null;
       return row;
     });
+    // fallback PE: vn ที่ไม่มี OPD-DOCTOR ใช้เวลาลงวินิจฉัยใน ovstdiag แทน
+    const drVns = new Set(drTime.map((row: any) => row.vn));
+    const dxTime = await db('ovstdiag as x')
+      .leftJoin('doctor as d', 'd.code', 'x.doctor')
+      .select('x.vn', 'x.doctor', 'd.licenseno as reference_code',
+        db.raw(`MIN(${ts('x.vstdate', 'x.vsttime')}) AS dx_start`),
+        db.raw('MAX(x.update_datetime) AS dx_end'))
+      .whereIn('x.vn', visitNo)
+      .groupBy('x.vn', 'x.doctor', 'd.licenseno');
+    drTime = drTime.concat(
+      dxTime.filter((row: any) => !drVns.has(row.vn)).map((row: any) => ({
+        vn: row.vn, stage_code: 'PE', reference_type: 'DR',
+        reference_code: row.reference_code || null,
+        time_start: row.dx_start, time_end: row.dx_end || row.dx_start
+      }))
+    );
 
 
     // Service Time ตารางรวม --------------------------------------------------
@@ -2990,11 +3019,24 @@ export class HisHosxpv4Model {
         'q.vn',
         'v.vn'
       )
+      // เวลาสั่งยาครั้งแรกจาก opitemrece (ครอบคลุม vn ที่ไม่มี rx marker เลย)
+      .leftJoin(
+        db('opitemrece as i')
+          .join('drugitems as dd', 'dd.icode', 'i.icode')
+          .select('i.vn', db.raw(`MIN(${ts('i.rxdate', 'i.rxtime')}) AS order_at`))
+          .whereIn('i.vn', visitNo)
+          .groupBy('i.vn')
+          .as('ord'),
+        'ord.vn',
+        'v.vn'
+      )
       .select(
         'v.vn',
         'q.rx_entry_at',
         'q.rx_check_end',
+        'ord.order_at',
         'r.review_start_datetime as review_start_at',
+        'r.review_finish_datetime as review_finish_at',
         'r.dispense_datetime as dispense_at',
         db.raw(`CASE
                  WHEN q.rx_entry_at IS NOT NULL
@@ -3009,9 +3051,9 @@ export class HisHosxpv4Model {
     let drugTime = rxWaitMinutes.map(row => ({
       vn: row.vn,
       stage_code: 'DRUG',
-      order_time: row?.rx_entry_at || null,
-      time_start: row?.review_start_at || row?.rx_entry_at,
-      time_end: row.dispense_at || row.rx_check_end || null,
+      order_time: row?.order_at || row?.rx_entry_at || null,
+      time_start: row?.review_start_at || row?.rx_entry_at || row?.order_at,
+      time_end: row.dispense_at || row.rx_check_end || row.review_finish_at || null,
       rx_wait_minutes: row.rx_wait_minutes
     }));
 
