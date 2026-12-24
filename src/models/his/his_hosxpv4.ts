@@ -2941,8 +2941,28 @@ export class HisHosxpv4Model {
       .whereIn('vn', visitNo)
       .andWhere('ovst_service_time_type_code', 'OPD-SCREEN')
       .groupBy('vn');
+    // opdscreen_bp ไม่มีเวลาจบ — ใช้เวลาจบของ OPD-SCREEN เป็น end
+    // ถ้าไม่มีให้ end = start (วัดสัญญาณชีพเป็นจุดเดียว) เพื่อให้ส่วนกลางคำนวณเวลารอพบแพทย์ได้
+    const scrEndMap = new Map(scrSvc.map((row: any) => [row.vn, row.time_end]));
+    opdVS = opdVS.map((row: any) => {
+      row.time_end = scrEndMap.get(row.vn) || row.time_start;
+      return row;
+    });
     opdVS = opdVS.concat(
       scrSvc.filter((row: any) => !scrVns.has(row.vn))
+        .map((row: any) => ({ ...row, stage_code: 'SCR' }))
+    );
+    // fallback SCR สำหรับ ER: vn ที่ยังไม่มีเวลาคัดกรอง ใช้เวลา triage (OPD-ER) แทน
+    const scrVns2 = new Set(opdVS.map((row: any) => row.vn));
+    const erSvc = await db('ovst_service_time')
+      .select('vn')
+      .min('service_begin_datetime as time_start')
+      .max('service_end_datetime as time_end')
+      .whereIn('vn', visitNo)
+      .andWhere('ovst_service_time_type_code', 'OPD-ER')
+      .groupBy('vn');
+    opdVS = opdVS.concat(
+      erSvc.filter((row: any) => !scrVns2.has(row.vn))
         .map((row: any) => ({ ...row, stage_code: 'SCR' }))
     );
 
